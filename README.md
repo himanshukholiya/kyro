@@ -10,6 +10,13 @@ It is designed for near-real-time lag monitoring across multiple clusters with:
 - No database
 - Optional append-only snapshot logging to `/data/lag-snapshots.log`
 
+`NOTE : ENABLE DEMO STREAMS FROM APP SETTINGS TO SEE IT IN ACTIONS`
+
+<img width="2940" height="1454" alt="image" src="https://github.com/user-attachments/assets/da0ae043-69ed-4219-9c61-b9dfb6c4fbb6" />
+
+<img width="2940" height="1455" alt="image" src="https://github.com/user-attachments/assets/133aa206-49b0-4ee7-9bd0-90395e9d4f64" />
+
+
 ## Core behavior
 
 - Multiple cluster configs persisted in local JSON (`clusters.json`)
@@ -21,6 +28,7 @@ It is designed for near-real-time lag monitoring across multiple clusters with:
 - Dashboard shows only lagging topics, with zero-lag grace for 2 refresh cycles
 - Topic cards sorted by highest lag first
 - Expandable partition details loaded on demand
+- Demo stream controls are disabled by default and can be enabled from App Settings
 
 ## Stack
 
@@ -55,6 +63,7 @@ Frontend runs on `http://127.0.0.1:5173` and proxies `/api` to the backend.
 - `GET /api/clusters` - list clusters + active cluster + auto mode
 - `POST /api/clusters` - add a cluster config
 - `POST /api/clusters/switch` - switch active cluster
+- `POST /api/clusters/demo` - add demo cluster (requires demo toggle enabled in UI)
 - `GET /api/lag-snapshot?refresh=true|false` - fetch lag snapshot
 - `POST /api/auto-mode` - toggle unified auto mode
 - `GET /api/topics/{topic}/partitions` - fetch partition details for active cluster
