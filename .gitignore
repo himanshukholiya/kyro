@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# macOS/editor
+.DS_Store
+*.swp
+
+# Frontend generated/dependency output
+frontend/node_modules/
+frontend/dist/
+
+# Local debug/log output
+data/
+/data/
+*.log
+
+
+# Node
+node_modules/
+dist/
+.env
+
+
+venv/

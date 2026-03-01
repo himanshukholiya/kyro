@@ -1,0 +1,14 @@
+{
+  "clusters": [
+    {
+      "name": "demo-local",
+      "bootstrap_servers": [
+        "demo:9092"
+      ],
+      "client_settings": {
+        "demo_mode": true
+      }
+    }
+  ],
+  "active_cluster": "demo-local"
+}

@@ -1,0 +1,12 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+*.swp
+.DS_Store
+frontend/node_modules
+frontend/dist
+kafka-ui
+static
