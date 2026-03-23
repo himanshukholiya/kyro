@@ -209,6 +209,175 @@ body {
   border: 1px solid var(--line);
   border-radius: 8px;
   margin-bottom: var(--space-3);
+  background: color-mix(in oklab, var(--surface) 86%, transparent);
+}
+
+.cluster-page {
+  padding: var(--space-4);
+  display: grid;
+  gap: var(--space-3);
+}
+
+.cluster-page-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.cluster-page-head h2 {
+  margin: var(--space-1) 0;
+  font-size: 1.35rem;
+}
+
+.cluster-page-kicker {
+  margin: 0;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 0.68rem;
+}
+
+.cluster-form h3 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.cluster-form.cluster-form-page {
+  width: min(920px, 100%);
+  margin: 0;
+  padding: var(--space-4);
+  gap: var(--space-3);
+}
+
+.cluster-form-block {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.field-hint {
+  font-size: 0.7rem;
+  line-height: 1.5;
+  color: color-mix(in oklab, var(--muted) 90%, transparent);
+}
+
+.checkbox-field {
+  gap: var(--space-2);
+}
+
+.checkbox-control {
+  display: inline-flex;
+  gap: var(--space-2);
+  align-items: center;
+  color: var(--text);
+}
+
+.checkbox-control input {
+  margin: 0;
+}
+
+.form-section {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid color-mix(in oklab, var(--line) 82%, transparent);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--surface-2) 90%, transparent);
+}
+
+.section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.section-head p {
+  margin: var(--space-1) 0 0;
+}
+
+.section-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.bootstrap-list {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.bootstrap-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 88px auto;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.bootstrap-row input:last-of-type {
+  text-align: center;
+}
+
+.bootstrap-remove {
+  min-width: 88px;
+}
+
+.bootstrap-add {
+  justify-self: flex-start;
+}
+
+.cluster-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.truststore-panel {
+  gap: var(--space-3);
+}
+
+.upload-group {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.upload-label {
+  font-size: 0.77rem;
+  color: var(--muted);
+}
+
+.cluster-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.status-panel {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: 10px;
+  border: 1px solid var(--line);
+}
+
+.status-success {
+  background: color-mix(in oklab, var(--green) 16%, var(--surface-2) 84%);
+  border-color: color-mix(in oklab, var(--green) 58%, var(--line) 42%);
+  color: color-mix(in oklab, var(--green) 82%, white 18%);
+}
+
+.status-error {
+  background: color-mix(in oklab, var(--red) 16%, var(--surface-2) 84%);
+  border-color: color-mix(in oklab, var(--red) 58%, var(--line) 42%);
+  color: #ffdede;
+}
+
+.status-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: 0.74rem;
 }
 
 label {
@@ -307,6 +476,13 @@ button:disabled {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.cluster-meta {
+  font-size: 0.67rem;
+  color: color-mix(in oklab, var(--muted) 90%, transparent);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 .content-wrap {
@@ -890,6 +1066,32 @@ td {
     flex-direction: column;
     align-items: flex-start;
     gap: var(--space-2);
+  }
+
+  .cluster-grid,
+  .bootstrap-row {
+    grid-template-columns: 1fr;
+  }
+
+  .cluster-page,
+  .cluster-form.cluster-form-page {
+    padding: var(--space-3);
+  }
+
+  .cluster-page-head,
+  .cluster-form-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .bootstrap-remove,
+  .bootstrap-add {
+    justify-self: stretch;
+  }
+
+  .section-head {
+    flex-direction: column;
+    align-items: stretch;
   }
 
   .brand-footer {

@@ -7,6 +7,7 @@ It is designed for near-real-time lag monitoring across multiple clusters with:
 - FastAPI backend (async, memory-only runtime state)
 - `aiokafka` lag collection
 - Svelte SPA with animated lag cards and cluster switching
+- Structured cluster onboarding for cloud Kafka auth (`SASL_SSL`, SCRAM, truststores)
 - No database
 - Optional append-only snapshot logging to `/data/lag-snapshots.log`
 
@@ -21,6 +22,13 @@ It is designed for near-real-time lag monitoring across multiple clusters with:
 
 - Multiple cluster configs persisted in local JSON (`clusters.json`)
 - Active cluster switching from left sidebar
+- Cluster form supports:
+  - multiple bootstrap servers
+  - `security_protocol`
+  - `sasl_mechanism`
+  - SASL username/password
+  - truststore upload or manual path entry
+  - optional advanced `aiokafka` JSON settings
 - Manual refresh for immediate lag fetch
 - Unified Auto Mode toggle:
   - ON: auto refresh every 30s + background sampling every 5m
@@ -62,6 +70,7 @@ Frontend runs on `http://127.0.0.1:5173` and proxies `/api` to the backend.
 
 - `GET /api/clusters` - list clusters + active cluster + auto mode
 - `POST /api/clusters` - add a cluster config
+- `POST /api/uploads/truststore` - upload a truststore file and receive its saved path
 - `POST /api/clusters/switch` - switch active cluster
 - `POST /api/clusters/demo` - add demo cluster (requires demo toggle enabled in UI)
 - `GET /api/lag-snapshot?refresh=true|false` - fetch lag snapshot
@@ -72,7 +81,20 @@ Frontend runs on `http://127.0.0.1:5173` and proxies `/api` to the backend.
 
 - Cluster config file: `clusters.json` (auto-created)
 - Snapshot debug file: `/data/lag-snapshots.log` (append-only JSON lines)
+- Uploaded truststores directory: `/data/uploads` by default
 - If `/data` is missing/unwritable, app still runs (snapshot writes are skipped)
+
+## Cloud Kafka notes
+
+- KYRO accepts PKCS12 truststores (`.pkcs12`, `.p12`, `.pfx`) and PEM-style CA bundles.
+- Existing file paths such as `/etc/kafkaui/uploads/<truststore>.pkcs12-<timestamp>` are supported as long as the KYRO process can read that path.
+- Java `JKS` truststores are not supported directly. Convert them to PKCS12 or PEM first.
+- Advanced JSON accepts `aiokafka` kwargs. For convenience, common Kafka UI / Java keys are translated when possible:
+  - `security.protocol`
+  - `sasl.mechanism`
+  - `sasl.jaas.config`
+  - `ssl.truststore.location`
+  - `ssl.truststore.password`
 
 ## Docker (single container)
 

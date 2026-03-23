@@ -5,6 +5,9 @@ import json
 import math
 import os
 import random
+import re
+import ssl
+import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -13,7 +16,9 @@ from typing import Any, Deque
 
 from aiokafka import AIOKafkaConsumer, TopicPartition
 from aiokafka.admin import AIOKafkaAdminClient
-from fastapi import FastAPI, HTTPException, Query
+from cryptography.hazmat.primitives.serialization import Encoding
+from cryptography.hazmat.primitives.serialization.pkcs12 import load_key_and_certificates
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,11 +31,28 @@ CLUSTER_CONFIG_PATH = Path(
 SNAPSHOT_LOG_PATH = Path(
     os.getenv("KYRO_SNAPSHOT_LOG", os.getenv("HIM_KAFKA_SNAPSHOT_LOG", "/data/lag-snapshots.log"))
 )
+UPLOADS_DIR = Path(
+    os.getenv("KYRO_UPLOADS_DIR", os.getenv("HIM_KAFKA_UPLOADS_DIR", "/data/uploads"))
+)
 AUTO_REFRESH_SECONDS = 30
 BACKGROUND_SAMPLE_SECONDS = 300
 MAX_TOPIC_HISTORY = 8
 MAX_PARTITION_HISTORY = 8
 ZERO_LAG_GRACE_CYCLES = 2
+ALLOWED_SECURITY_PROTOCOLS = {"PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"}
+ALLOWED_SASL_MECHANISMS = {"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"}
+SUPPORTED_JAVA_STYLE_SETTINGS = {
+    "security.protocol",
+    "sasl.mechanism",
+    "sasl.jaas.config",
+    "ssl.truststore.location",
+    "ssl.truststore.password",
+}
+SECRET_SETTING_TOKENS = ("password", "secret", "token", "jaas")
+JAAS_CREDENTIAL_PATTERN = re.compile(
+    r'(?P<key>username|password)\s*=\s*(?:"(?P<quoted>[^"]*)"|(?P<bare>[^";\s]+))'
+)
+SSL_CONTEXT_CACHE: dict[tuple[str, str, int], ssl.SSLContext] = {}
 
 
 def utc_now() -> datetime:
@@ -53,10 +75,134 @@ def parse_bootstrap_servers(value: list[str] | str) -> list[str]:
     return servers
 
 
+def normalize_optional_string(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def sanitize_upload_filename(filename: str | None) -> str:
+    candidate = Path(filename or "truststore").name
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", candidate).strip("-.")
+    return sanitized or "truststore"
+
+
+def parse_jaas_credentials(value: str) -> tuple[str | None, str | None]:
+    username: str | None = None
+    password: str | None = None
+    for match in JAAS_CREDENTIAL_PATTERN.finditer(value):
+        parsed = match.group("quoted") or match.group("bare")
+        if match.group("key") == "username":
+            username = parsed
+        elif match.group("key") == "password":
+            password = parsed
+    return username, password
+
+
+def mask_client_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    masked: dict[str, Any] = {}
+    for key, value in settings.items():
+        key_text = str(key)
+        if any(token in key_text.lower() for token in SECRET_SETTING_TOKENS):
+            masked[key_text] = "******"
+        else:
+            masked[key_text] = value
+    return masked
+
+
+def build_ssl_context(
+    truststore_location: str, truststore_password: str | None = None
+) -> ssl.SSLContext:
+    path = Path(truststore_location).expanduser()
+    if not path.exists():
+        raise ValueError(f"Truststore file not found: {path}")
+    if not path.is_file():
+        raise ValueError(f"Truststore path is not a file: {path}")
+
+    cache_key = (
+        str(path),
+        truststore_password or "",
+        path.stat().st_mtime_ns,
+    )
+    cached = SSL_CONTEXT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    suffix = path.suffix.lower()
+    is_pkcs12 = suffix in {".pkcs12", ".p12", ".pfx"}
+    is_jks = suffix == ".jks"
+    is_der_or_cer = suffix in {".der", ".cer"}
+    context = ssl.create_default_context()
+
+    if is_pkcs12:
+        raw = path.read_bytes()
+        password_bytes = (
+            truststore_password.encode("utf-8") if truststore_password is not None else None
+        )
+        _, certificate, additional_certificates = load_key_and_certificates(raw, password_bytes)
+        pem_chunks: list[bytes] = []
+        if certificate is not None:
+            pem_chunks.append(certificate.public_bytes(Encoding.PEM))
+        for item in additional_certificates or []:
+            pem_chunks.append(item.public_bytes(Encoding.PEM))
+        if not pem_chunks:
+            raise ValueError(f"PKCS12 truststore does not contain any certificates: {path}")
+        context.load_verify_locations(cadata=b"".join(pem_chunks).decode("ascii"))
+    elif is_jks:
+        raise ValueError(
+            "JKS truststores are not supported by KYRO. Use PKCS12/P12 or PEM truststores instead."
+        )
+    elif is_der_or_cer:
+        raw = path.read_bytes()
+        try:
+            context.load_verify_locations(cadata=raw)
+        except ssl.SSLError:
+            context.load_verify_locations(cafile=str(path))
+    else:
+        context.load_verify_locations(cafile=str(path))
+
+    SSL_CONTEXT_CACHE[cache_key] = context
+    return context
+
+
+async def save_uploaded_file(file: UploadFile, target_dir: Path) -> Path:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    filename = sanitize_upload_filename(file.filename)
+    timestamp = int(time.time())
+    target = target_dir / f"{filename}-{timestamp}"
+    counter = 1
+    while target.exists():
+        target = target_dir / f"{filename}-{timestamp}-{counter}"
+        counter += 1
+    try:
+        with target.open("wb") as handle:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                handle.write(chunk)
+    finally:
+        await file.close()
+    return target
+
+
+@dataclass
+class ClusterConnectionConfig:
+    security_protocol: str | None = None
+    sasl_mechanism: str | None = None
+    sasl_username: str | None = None
+    sasl_password: str | None = None
+    truststore_location: str | None = None
+    truststore_password: str | None = None
+
+
 @dataclass
 class ClusterConfig:
     name: str
     bootstrap_servers: list[str]
+    read_only: bool = False
+    connection: ClusterConnectionConfig = field(default_factory=ClusterConnectionConfig)
     client_settings: dict[str, Any] = field(default_factory=dict)
 
 
@@ -118,6 +264,46 @@ class ClusterStore:
         self.active_cluster: str | None = None
         self._load()
 
+    @staticmethod
+    def _serialize_cluster(cluster: ClusterConfig, include_secrets: bool) -> dict[str, Any]:
+        payload = {
+            "name": cluster.name,
+            "bootstrap_servers": cluster.bootstrap_servers,
+            "read_only": cluster.read_only,
+        }
+
+        connection_payload: dict[str, Any] = {}
+        if cluster.connection.security_protocol:
+            connection_payload["security_protocol"] = cluster.connection.security_protocol
+        if cluster.connection.sasl_mechanism:
+            connection_payload["sasl_mechanism"] = cluster.connection.sasl_mechanism
+        if cluster.connection.truststore_location:
+            connection_payload["truststore_location"] = cluster.connection.truststore_location
+        if include_secrets:
+            if cluster.connection.sasl_username:
+                connection_payload["sasl_username"] = cluster.connection.sasl_username
+            if cluster.connection.sasl_password:
+                connection_payload["sasl_password"] = cluster.connection.sasl_password
+            if cluster.connection.truststore_password:
+                connection_payload["truststore_password"] = cluster.connection.truststore_password
+        else:
+            connection_payload["has_sasl_credentials"] = bool(
+                cluster.connection.sasl_username and cluster.connection.sasl_password
+            )
+            connection_payload["has_truststore_password"] = bool(
+                cluster.connection.truststore_location and cluster.connection.truststore_password
+            )
+
+        if connection_payload:
+            payload["connection"] = connection_payload
+
+        if include_secrets:
+            payload["client_settings"] = cluster.client_settings
+        else:
+            payload["client_settings"] = mask_client_settings(cluster.client_settings)
+
+        return payload
+
     def _load(self) -> None:
         if not self.path.exists():
             self._persist()
@@ -145,9 +331,31 @@ class ClusterStore:
             if not isinstance(client_settings, dict):
                 client_settings = {}
 
+            read_only = bool(cluster.get("read_only", False))
+            connection_payload = cluster.get("connection") or {}
+            if not isinstance(connection_payload, dict):
+                connection_payload = {}
+
             self.clusters[name] = ClusterConfig(
                 name=name,
                 bootstrap_servers=bootstrap_servers,
+                read_only=read_only,
+                connection=ClusterConnectionConfig(
+                    security_protocol=normalize_optional_string(
+                        connection_payload.get("security_protocol")
+                    ),
+                    sasl_mechanism=normalize_optional_string(
+                        connection_payload.get("sasl_mechanism")
+                    ),
+                    sasl_username=normalize_optional_string(connection_payload.get("sasl_username")),
+                    sasl_password=normalize_optional_string(connection_payload.get("sasl_password")),
+                    truststore_location=normalize_optional_string(
+                        connection_payload.get("truststore_location")
+                    ),
+                    truststore_password=normalize_optional_string(
+                        connection_payload.get("truststore_password")
+                    ),
+                ),
                 client_settings=client_settings,
             )
 
@@ -163,11 +371,7 @@ class ClusterStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "clusters": [
-                {
-                    "name": cluster.name,
-                    "bootstrap_servers": cluster.bootstrap_servers,
-                    "client_settings": cluster.client_settings,
-                }
+                self._serialize_cluster(cluster, include_secrets=True)
                 for cluster in sorted(self.clusters.values(), key=lambda item: item.name)
             ],
             "active_cluster": self.active_cluster,
@@ -176,11 +380,7 @@ class ClusterStore:
 
     def list_clusters(self) -> list[dict[str, Any]]:
         return [
-            {
-                "name": cluster.name,
-                "bootstrap_servers": cluster.bootstrap_servers,
-                "client_settings": cluster.client_settings,
-            }
+            self._serialize_cluster(cluster, include_secrets=False)
             for cluster in sorted(self.clusters.values(), key=lambda item: item.name)
         ]
 
@@ -261,34 +461,263 @@ class LagMonitorService:
                 except Exception:
                     continue
 
-    async def add_cluster(
-        self, name: str, bootstrap_servers: list[str] | str, client_settings: dict[str, Any]
-    ) -> dict[str, Any]:
-        normalized_name = name.strip()
-        if not normalized_name:
-            raise HTTPException(status_code=400, detail="Cluster name is required.")
+    def _extract_client_settings(
+        self, raw_settings: dict[str, Any]
+    ) -> tuple[dict[str, Any], ClusterConnectionConfig]:
+        normalized: dict[str, Any] = {}
+        connection = ClusterConnectionConfig()
+        unsupported_java_settings: list[str] = []
 
-        if normalized_name in self.store.clusters:
-            raise HTTPException(status_code=409, detail="Cluster name already exists.")
+        for raw_key, raw_value in raw_settings.items():
+            key = str(raw_key)
+            if "." not in key:
+                normalized[key] = raw_value
+                continue
+
+            if key not in SUPPORTED_JAVA_STYLE_SETTINGS:
+                unsupported_java_settings.append(key)
+                continue
+
+            if key == "security.protocol":
+                connection.security_protocol = normalize_optional_string(raw_value)
+            elif key == "sasl.mechanism":
+                connection.sasl_mechanism = normalize_optional_string(raw_value)
+            elif key == "sasl.jaas.config":
+                username, password = parse_jaas_credentials(str(raw_value))
+                connection.sasl_username = connection.sasl_username or username
+                connection.sasl_password = connection.sasl_password or password
+            elif key == "ssl.truststore.location":
+                connection.truststore_location = normalize_optional_string(raw_value)
+            elif key == "ssl.truststore.password":
+                connection.truststore_password = normalize_optional_string(raw_value)
+
+        if unsupported_java_settings:
+            rendered = ", ".join(sorted(unsupported_java_settings))
+            raise ValueError(
+                "Unsupported Java-style client settings: "
+                f"{rendered}. Use KYRO's structured fields or aiokafka-style option names."
+            )
+
+        return normalized, connection
+
+    def _build_client_settings(self, cluster: ClusterConfig) -> dict[str, Any]:
+        normalized_settings, legacy_connection = self._extract_client_settings(
+            cluster.client_settings
+        )
+        settings = dict(normalized_settings)
+        connection = cluster.connection
+
+        security_protocol = (
+            connection.security_protocol
+            or legacy_connection.security_protocol
+            or normalize_optional_string(settings.get("security_protocol"))
+        )
+        sasl_mechanism = (
+            connection.sasl_mechanism
+            or legacy_connection.sasl_mechanism
+            or normalize_optional_string(settings.get("sasl_mechanism"))
+        )
+        sasl_username = (
+            connection.sasl_username
+            or legacy_connection.sasl_username
+            or normalize_optional_string(settings.get("sasl_plain_username"))
+        )
+        sasl_password = (
+            connection.sasl_password
+            or legacy_connection.sasl_password
+            or normalize_optional_string(settings.get("sasl_plain_password"))
+        )
+        truststore_location = connection.truststore_location or legacy_connection.truststore_location
+        truststore_password = connection.truststore_password or legacy_connection.truststore_password
+
+        if security_protocol:
+            security_protocol = security_protocol.upper()
+            if security_protocol not in ALLOWED_SECURITY_PROTOCOLS:
+                raise ValueError(
+                    "Unsupported security protocol. Expected one of: "
+                    f"{', '.join(sorted(ALLOWED_SECURITY_PROTOCOLS))}."
+                )
+            settings["security_protocol"] = security_protocol
+        if sasl_mechanism:
+            sasl_mechanism = sasl_mechanism.upper()
+            if sasl_mechanism not in ALLOWED_SASL_MECHANISMS:
+                raise ValueError(
+                    "Unsupported SASL mechanism. Expected one of: "
+                    f"{', '.join(sorted(ALLOWED_SASL_MECHANISMS))}."
+                )
+            settings["sasl_mechanism"] = sasl_mechanism
+        if sasl_username:
+            settings["sasl_plain_username"] = sasl_username
+        if sasl_password:
+            settings["sasl_plain_password"] = sasl_password
+
+        if truststore_location:
+            settings["ssl_context"] = build_ssl_context(truststore_location, truststore_password)
+        elif security_protocol in {"SSL", "SASL_SSL"}:
+            settings["ssl_context"] = ssl.create_default_context()
+
+        return settings
+
+    def _prepare_cluster(
+        self,
+        name: str,
+        bootstrap_servers: list[str] | str,
+        read_only: bool,
+        connection: ClusterConnectionConfig,
+        client_settings: dict[str, Any],
+        require_name: bool = True,
+    ) -> ClusterConfig:
+        normalized_name = name.strip()
+        if require_name and not normalized_name:
+            raise HTTPException(status_code=400, detail="Cluster name is required.")
+        if not normalized_name:
+            normalized_name = "__connection_test__"
 
         try:
             servers = parse_bootstrap_servers(bootstrap_servers)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        security_protocol = normalize_optional_string(connection.security_protocol)
+        if security_protocol:
+            security_protocol = security_protocol.upper()
+            if security_protocol not in ALLOWED_SECURITY_PROTOCOLS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Unsupported security protocol. Expected one of: "
+                        f"{', '.join(sorted(ALLOWED_SECURITY_PROTOCOLS))}."
+                    ),
+                )
+
+        sasl_mechanism = normalize_optional_string(connection.sasl_mechanism)
+        if sasl_mechanism:
+            sasl_mechanism = sasl_mechanism.upper()
+            if sasl_mechanism not in ALLOWED_SASL_MECHANISMS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Unsupported SASL mechanism. Expected one of: "
+                        f"{', '.join(sorted(ALLOWED_SASL_MECHANISMS))}."
+                    ),
+                )
+
+        sasl_username = normalize_optional_string(connection.sasl_username)
+        sasl_password = normalize_optional_string(connection.sasl_password)
+        truststore_location = normalize_optional_string(connection.truststore_location)
+        truststore_password = normalize_optional_string(connection.truststore_password)
+
+        if security_protocol in {"SASL_PLAINTEXT", "SASL_SSL"}:
+            if not sasl_mechanism:
+                raise HTTPException(
+                    status_code=400,
+                    detail="SASL mechanism is required for SASL security protocols.",
+                )
+            if not sasl_username or not sasl_password:
+                raise HTTPException(
+                    status_code=400,
+                    detail="SASL username and password are required for SASL security protocols.",
+                )
+
         cluster = ClusterConfig(
             name=normalized_name,
             bootstrap_servers=servers,
+            read_only=bool(read_only),
+            connection=ClusterConnectionConfig(
+                security_protocol=security_protocol,
+                sasl_mechanism=sasl_mechanism,
+                sasl_username=sasl_username,
+                sasl_password=sasl_password,
+                truststore_location=truststore_location,
+                truststore_password=truststore_password,
+            ),
             client_settings=client_settings,
         )
+
+        try:
+            if not bool(cluster.client_settings.get("demo_mode")):
+                self._build_client_settings(cluster)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return cluster
+
+    async def add_cluster(
+        self,
+        name: str,
+        bootstrap_servers: list[str] | str,
+        read_only: bool,
+        connection: ClusterConnectionConfig,
+        client_settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        normalized_name = name.strip()
+        if normalized_name in self.store.clusters:
+            raise HTTPException(status_code=409, detail="Cluster name already exists.")
+        cluster = self._prepare_cluster(
+            name=name,
+            bootstrap_servers=bootstrap_servers,
+            read_only=read_only,
+            connection=connection,
+            client_settings=client_settings,
+            require_name=True,
+        )
+
         self.store.add_cluster(cluster)
         return {
-            "cluster": {
-                "name": cluster.name,
-                "bootstrap_servers": cluster.bootstrap_servers,
-                "client_settings": cluster.client_settings,
-            },
+            "cluster": ClusterStore._serialize_cluster(cluster, include_secrets=False),
             "active_cluster": self.store.active_cluster,
+        }
+
+    async def test_cluster_connection(
+        self,
+        name: str,
+        bootstrap_servers: list[str] | str,
+        read_only: bool,
+        connection: ClusterConnectionConfig,
+        client_settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        cluster = self._prepare_cluster(
+            name=name,
+            bootstrap_servers=bootstrap_servers,
+            read_only=read_only,
+            connection=connection,
+            client_settings=client_settings,
+            require_name=False,
+        )
+
+        if bool(cluster.client_settings.get("demo_mode")):
+            return {
+                "ok": True,
+                "message": "Demo cluster configuration is valid.",
+                "cluster_name": cluster.name,
+            }
+
+        resolved_settings = self._build_client_settings(cluster)
+        admin = AIOKafkaAdminClient(
+            bootstrap_servers=cluster.bootstrap_servers,
+            **resolved_settings,
+        )
+
+        await admin.start()
+        try:
+            cluster_metadata = await admin.describe_cluster()
+            consumer_groups = await admin.list_consumer_groups()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Connection test failed: {exc}",
+            ) from exc
+        finally:
+            await admin.close()
+
+        return {
+            "ok": True,
+            "message": "Connection test succeeded.",
+            "cluster_name": cluster.name,
+            "cluster_id": cluster_metadata.get("cluster_id"),
+            "controller_id": cluster_metadata.get("controller_id"),
+            "broker_count": len(cluster_metadata.get("brokers") or []),
+            "consumer_group_count": len(consumer_groups or []),
         }
 
     async def add_demo_cluster(self, name: str = "demo-local") -> dict[str, Any]:
@@ -310,11 +739,9 @@ class LagMonitorService:
 
         self.store.switch_cluster(normalized_name)
         return {
-            "cluster": {
-                "name": normalized_name,
-                "bootstrap_servers": self.store.clusters[normalized_name].bootstrap_servers,
-                "client_settings": self.store.clusters[normalized_name].client_settings,
-            },
+            "cluster": ClusterStore._serialize_cluster(
+                self.store.clusters[normalized_name], include_secrets=False
+            ),
             "active_cluster": self.store.active_cluster,
         }
 
@@ -424,9 +851,10 @@ class LagMonitorService:
         if bool(cluster.client_settings.get("demo_mode")):
             return self._generate_demo_records(cluster, timestamp)
 
+        client_settings = self._build_client_settings(cluster)
         admin = AIOKafkaAdminClient(
             bootstrap_servers=cluster.bootstrap_servers,
-            **cluster.client_settings,
+            **client_settings,
         )
         consumer: AIOKafkaConsumer | None = None
 
@@ -474,7 +902,7 @@ class LagMonitorService:
             consumer = AIOKafkaConsumer(
                 bootstrap_servers=cluster.bootstrap_servers,
                 enable_auto_commit=False,
-                **cluster.client_settings,
+                **client_settings,
             )
             await consumer.start()
 
@@ -707,10 +1135,24 @@ class LagMonitorService:
             return
 
 
-class AddClusterRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=128)
+class ClusterConnectionRequest(BaseModel):
     bootstrap_servers: list[str] | str
+    read_only: bool = False
+    security_protocol: str | None = None
+    sasl_mechanism: str | None = None
+    sasl_username: str | None = None
+    sasl_password: str | None = None
+    truststore_location: str | None = None
+    truststore_password: str | None = None
     client_settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class AddClusterRequest(ClusterConnectionRequest):
+    name: str = Field(min_length=1, max_length=128)
+
+
+class TestClusterRequest(ClusterConnectionRequest):
+    name: str = ""
 
 
 class SwitchClusterRequest(BaseModel):
@@ -763,6 +1205,33 @@ async def add_cluster(request: AddClusterRequest) -> dict[str, Any]:
     return await service.add_cluster(
         name=request.name,
         bootstrap_servers=request.bootstrap_servers,
+        read_only=request.read_only,
+        connection=ClusterConnectionConfig(
+            security_protocol=request.security_protocol,
+            sasl_mechanism=request.sasl_mechanism,
+            sasl_username=request.sasl_username,
+            sasl_password=request.sasl_password,
+            truststore_location=request.truststore_location,
+            truststore_password=request.truststore_password,
+        ),
+        client_settings=request.client_settings,
+    )
+
+
+@app.post("/api/clusters/test")
+async def test_cluster(request: TestClusterRequest) -> dict[str, Any]:
+    return await service.test_cluster_connection(
+        name=request.name,
+        bootstrap_servers=request.bootstrap_servers,
+        read_only=request.read_only,
+        connection=ClusterConnectionConfig(
+            security_protocol=request.security_protocol,
+            sasl_mechanism=request.sasl_mechanism,
+            sasl_username=request.sasl_username,
+            sasl_password=request.sasl_password,
+            truststore_location=request.truststore_location,
+            truststore_password=request.truststore_password,
+        ),
         client_settings=request.client_settings,
     )
 
@@ -775,6 +1244,22 @@ async def add_demo_cluster(request: DemoClusterRequest) -> dict[str, Any]:
 @app.post("/api/clusters/switch")
 async def switch_cluster(request: SwitchClusterRequest) -> dict[str, Any]:
     return service.switch_cluster(request.name)
+
+
+@app.post("/api/uploads/truststore")
+async def upload_truststore(file: UploadFile = File(...)) -> dict[str, str]:
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Truststore file is required.")
+
+    try:
+        location = await save_uploaded_file(file, UPLOADS_DIR)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to save truststore upload: {exc}",
+        ) from exc
+
+    return {"location": str(location)}
 
 
 @app.get("/api/lag-snapshot")

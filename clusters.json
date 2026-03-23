@@ -5,6 +5,7 @@
       "bootstrap_servers": [
         "demo:9092"
       ],
+      "read_only": false,
       "client_settings": {
         "demo_mode": true
       }

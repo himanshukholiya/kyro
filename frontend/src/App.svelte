@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import { flip } from "svelte/animate";
   import { fade, slide } from "svelte/transition";
+  import ClusterConfigPage from "./ClusterConfigPage.svelte";
 
   const SETTINGS_KEY = "kyro.ui.settings.v1";
   const LEGACY_SETTINGS_KEY = "kyro.ui.settings.v0";
@@ -17,6 +18,28 @@
     themeMode: "dark",
     sidebarCollapsed: false
   };
+  const ADVANCED_SETTINGS_PLACEHOLDER = '{"request_timeout_ms": 20000}';
+  const SECURITY_PROTOCOLS = ["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"];
+  const SASL_MECHANISMS = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"];
+
+  function createBootstrapServer() {
+    return { host: "", port: "" };
+  }
+
+  function createEmptyClusterForm() {
+    return {
+      name: "",
+      read_only: false,
+      bootstrap_servers: [createBootstrapServer()],
+      security_protocol: "PLAINTEXT",
+      sasl_mechanism: "SCRAM-SHA-512",
+      sasl_username: "",
+      sasl_password: "",
+      truststore_location: "",
+      truststore_password: "",
+      client_settings: ""
+    };
+  }
 
   let clusters = [];
   let activeCluster = "";
@@ -28,9 +51,12 @@
 
   let isLoadingSnapshot = false;
   let isSavingCluster = false;
+  let isTestingCluster = false;
+  let isUploadingTruststore = false;
   let isLoadingPartition = false;
   let showAddCluster = false;
   let refreshError = "";
+  let clusterFormFeedback = null;
   let showSettings = false;
 
   let referenceMaxLag = 0;
@@ -42,11 +68,8 @@
   let appSettings = { ...DEFAULT_SETTINGS };
   let settingsDraft = { ...DEFAULT_SETTINGS };
 
-  let clusterForm = {
-    name: "",
-    bootstrap_servers: "",
-    client_settings: ""
-  };
+  let clusterForm = createEmptyClusterForm();
+  let truststoreInputKey = 0;
 
   let autoRefreshTimer = null;
   let timestampPulseTimer = null;
@@ -373,11 +396,14 @@
   }
 
   async function api(path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (!(options.body instanceof FormData) && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+
     const response = await fetch(path, {
-      headers: {
-        "Content-Type": "application/json"
-      },
-      ...options
+      ...options,
+      headers
     });
 
     let payload = {};
@@ -392,6 +418,148 @@
     }
 
     return payload;
+  }
+
+  function clusterUsesSasl() {
+    return clusterForm.security_protocol === "SASL_PLAINTEXT" || clusterForm.security_protocol === "SASL_SSL";
+  }
+
+  function openAddClusterPage() {
+    showAddCluster = true;
+    refreshError = "";
+    clusterFormFeedback = null;
+  }
+
+  function closeAddClusterPage() {
+    showAddCluster = false;
+    clusterFormFeedback = null;
+  }
+
+  function setClusterFormFeedback(kind, message, details = null) {
+    clusterFormFeedback = kind ? { kind, message, details } : null;
+  }
+
+  function clearClusterFormFeedback() {
+    clusterFormFeedback = null;
+  }
+
+  function buildClusterPayload({ requireName } = { requireName: true }) {
+    const name = clusterForm.name.trim();
+    const normalizedServers = clusterForm.bootstrap_servers
+      .map((server) => ({
+        host: server.host.trim(),
+        port: server.port.trim()
+      }))
+      .filter((server) => server.host || server.port);
+
+    if (requireName && !name) {
+      throw new Error("Cluster name is required.");
+    }
+
+    if (normalizedServers.length === 0) {
+      throw new Error("At least one bootstrap server is required.");
+    }
+
+    if (normalizedServers.some((server) => !server.host || !server.port)) {
+      throw new Error("Each bootstrap server entry must include both host and port.");
+    }
+
+    if (clusterUsesSasl() && (!clusterForm.sasl_username.trim() || !clusterForm.sasl_password.trim())) {
+      throw new Error("SASL username and password are required for SASL-secured clusters.");
+    }
+
+    let parsedSettings = {};
+    if (clusterForm.client_settings.trim()) {
+      try {
+        parsedSettings = JSON.parse(clusterForm.client_settings);
+      } catch {
+        throw new Error("Client settings must be valid JSON.");
+      }
+
+      if (!parsedSettings || typeof parsedSettings !== "object" || Array.isArray(parsedSettings)) {
+        throw new Error("Advanced client settings must be a JSON object.");
+      }
+    }
+
+    return {
+      name,
+      bootstrap_servers: normalizedServers.map((server) => `${server.host}:${server.port}`),
+      read_only: clusterForm.read_only,
+      security_protocol: clusterForm.security_protocol,
+      sasl_mechanism: clusterUsesSasl() ? clusterForm.sasl_mechanism : null,
+      sasl_username: clusterUsesSasl() ? clusterForm.sasl_username.trim() : null,
+      sasl_password: clusterUsesSasl() ? clusterForm.sasl_password : null,
+      truststore_location: clusterForm.truststore_location.trim() || null,
+      truststore_password: clusterForm.truststore_password || null,
+      client_settings: parsedSettings
+    };
+  }
+
+  function addBootstrapServer() {
+    clusterFormFeedback = null;
+    clusterForm = {
+      ...clusterForm,
+      bootstrap_servers: [...clusterForm.bootstrap_servers, createBootstrapServer()]
+    };
+  }
+
+  function removeBootstrapServer(index) {
+    if (clusterForm.bootstrap_servers.length === 1) {
+      return;
+    }
+
+    clusterFormFeedback = null;
+    clusterForm = {
+      ...clusterForm,
+      bootstrap_servers: clusterForm.bootstrap_servers.filter((_, itemIndex) => itemIndex !== index)
+    };
+  }
+
+  function updateBootstrapServer(index, field, value) {
+    clusterFormFeedback = null;
+    clusterForm = {
+      ...clusterForm,
+      bootstrap_servers: clusterForm.bootstrap_servers.map((server, itemIndex) =>
+        itemIndex === index ? { ...server, [field]: value } : server
+      )
+    };
+  }
+
+  function resetTruststore() {
+    clusterFormFeedback = null;
+    clusterForm = {
+      ...clusterForm,
+      truststore_location: "",
+      truststore_password: ""
+    };
+    truststoreInputKey += 1;
+  }
+
+  async function uploadTruststore(event) {
+    const file = event.currentTarget.files?.[0];
+    if (!file) return;
+
+    isUploadingTruststore = true;
+    clusterFormFeedback = null;
+
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const payload = await api("/api/uploads/truststore", {
+        method: "POST",
+        body: formData
+      });
+
+      clusterForm = {
+        ...clusterForm,
+        truststore_location: payload.location || ""
+      };
+      truststoreInputKey += 1;
+    } catch (error) {
+      setClusterFormFeedback("error", error.message);
+    } finally {
+      isUploadingTruststore = false;
+    }
   }
 
   function startAutoRefreshTimer(intervalMs) {
@@ -517,47 +685,63 @@
     }
   }
 
-  async function submitCluster() {
-    if (!clusterForm.name.trim() || !clusterForm.bootstrap_servers.trim()) {
-      refreshError = "Cluster name and bootstrap servers are required.";
+  async function testClusterConnection() {
+    let payload;
+    try {
+      payload = buildClusterPayload({ requireName: false });
+    } catch (error) {
+      setClusterFormFeedback("error", error.message);
       return;
     }
 
-    let parsedSettings = {};
-    if (clusterForm.client_settings.trim()) {
-      try {
-        parsedSettings = JSON.parse(clusterForm.client_settings);
-      } catch {
-        refreshError = "Client settings must be valid JSON.";
-        return;
-      }
+    isTestingCluster = true;
+    setClusterFormFeedback(null);
+
+    try {
+      const result = await api("/api/clusters/test", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+
+      setClusterFormFeedback("success", result.message, {
+        broker_count: result.broker_count,
+        consumer_group_count: result.consumer_group_count,
+        cluster_id: result.cluster_id
+      });
+    } catch (error) {
+      setClusterFormFeedback("error", error.message);
+    } finally {
+      isTestingCluster = false;
+    }
+  }
+
+  async function submitCluster() {
+    let payload;
+    try {
+      payload = buildClusterPayload({ requireName: true });
+    } catch (error) {
+      setClusterFormFeedback("error", error.message);
+      return;
     }
 
     isSavingCluster = true;
-    refreshError = "";
+    setClusterFormFeedback(null);
 
     try {
       await api("/api/clusters", {
         method: "POST",
-        body: JSON.stringify({
-          name: clusterForm.name.trim(),
-          bootstrap_servers: clusterForm.bootstrap_servers.trim(),
-          client_settings: parsedSettings
-        })
+        body: JSON.stringify(payload)
       });
 
-      clusterForm = {
-        name: "",
-        bootstrap_servers: "",
-        client_settings: ""
-      };
-      showAddCluster = false;
+      clusterForm = createEmptyClusterForm();
+      truststoreInputKey += 1;
+      closeAddClusterPage();
 
       await loadClusters();
       referenceMaxLag = 0;
       await fetchSnapshot(true);
     } catch (error) {
-      refreshError = error.message;
+      setClusterFormFeedback("error", error.message);
     } finally {
       isSavingCluster = false;
     }
@@ -633,50 +817,16 @@
         <div class="sidebar-actions">
           <button
             class="ghost small add-cluster-btn"
-            aria-label={showAddCluster ? "Close add cluster form" : "Open add cluster form"}
-            title={showAddCluster ? "Close add cluster form" : "Open add cluster form"}
-            on:click={() => (showAddCluster = !showAddCluster)}
+            aria-label={showAddCluster ? "Close add cluster page" : "Open add cluster page"}
+            title={showAddCluster ? "Close add cluster page" : "Open add cluster page"}
+            on:click={showAddCluster ? closeAddClusterPage : openAddClusterPage}
           >
-            {showAddCluster ? "Close" : "Add Cluster"}
+            {showAddCluster ? "Back" : "Add Cluster"}
           </button>
         </div>
       </div>
 
-      {#if showAddCluster}
-        <form
-          class="cluster-form"
-          transition:slide={{ duration: appSettings.reduceMotion ? 0 : 180 }}
-          on:submit|preventDefault={submitCluster}
-        >
-          <label>
-            Name
-            <input bind:value={clusterForm.name} placeholder="prod-east" />
-          </label>
-
-          <label>
-            Bootstrap servers
-            <input
-              bind:value={clusterForm.bootstrap_servers}
-              placeholder="broker-1:9092,broker-2:9092"
-            />
-          </label>
-
-          <label>
-            Client settings (JSON)
-            <textarea
-              bind:value={clusterForm.client_settings}
-              rows="3"
-              placeholder="security_protocol: SASL_SSL"
-            ></textarea>
-          </label>
-
-          <button class="primary small" type="submit" disabled={isSavingCluster}>
-            {isSavingCluster ? "Saving..." : "Save Cluster"}
-          </button>
-        </form>
-      {/if}
-
-      <button class="primary small demo-btn" on:click={addDemoCluster} disabled={isSavingCluster}>
+      <button class="primary small demo-btn" on:click={addDemoCluster} disabled={isSavingCluster || isTestingCluster}>
         Add Demo Stream
       </button>
 
@@ -691,6 +841,12 @@
             >
               <span class="name">{cluster.name}</span>
               <span class="servers">{cluster.bootstrap_servers.join(", ")}</span>
+              {#if cluster.connection?.security_protocol || cluster.read_only}
+                <span class="cluster-meta">
+                  {cluster.connection?.security_protocol || "PLAINTEXT"}
+                  {cluster.read_only ? " · Read-only" : ""}
+                </span>
+              {/if}
             </button>
           {/each}
         {/if}
@@ -699,174 +855,197 @@
   </aside>
 
   <main class="content-wrap">
-    <section class={`cluster-summary panel ${refreshFlash ? "is-refreshing" : ""}`}>
-      <header class="topbar">
-        <div class="title-wrap">
-          <h2>{activeCluster || "No cluster selected"}</h2>
-          <p class={`last-updated ${timestampPulse ? "is-updating" : ""}`}>
-            Last updated: <strong>{formatTimestamp(lastUpdated)}</strong>
-          </p>
-        </div>
-
-        <div class="controls">
-          <button class="header-btn" on:click={() => fetchSnapshot(true)} disabled={!activeCluster}>
-            {isLoadingSnapshot ? "Refreshing..." : "Refresh Now"}
-          </button>
-
-          <button class="header-btn" on:click={resetReferenceScale} disabled={!activeCluster}>
-            Reset Peak
-          </button>
-
-          <button class="header-btn" on:click={openSettings}>
-            Settings
-          </button>
-
-          <button
-            class={`header-btn ${autoMode ? "enabled" : ""}`}
-            on:click={toggleAutoMode}
-            disabled={!activeCluster}
-          >
-            {autoMode ? "Auto Mode ON" : "Auto Mode OFF"}
-          </button>
-        </div>
-      </header>
-
-      {#if activeCluster && appSettings.showOverview}
-        <div class="summary-divider"></div>
-        <div class="overview-grid">
-          <div class="overview-item">
-            <span>Total Topics With Lag</span>
-            <strong>{sortedTopics.length}</strong>
+    {#if showAddCluster}
+      <ClusterConfigPage
+        clusterForm={clusterForm}
+        securityProtocols={SECURITY_PROTOCOLS}
+        saslMechanisms={SASL_MECHANISMS}
+        advancedSettingsPlaceholder={ADVANCED_SETTINGS_PLACEHOLDER}
+        isSavingCluster={isSavingCluster}
+        isTestingCluster={isTestingCluster}
+        isUploadingTruststore={isUploadingTruststore}
+        truststoreInputKey={truststoreInputKey}
+        feedback={clusterFormFeedback}
+        onClose={closeAddClusterPage}
+        onSubmit={submitCluster}
+        onTest={testClusterConnection}
+        onAddBootstrapServer={addBootstrapServer}
+        onRemoveBootstrapServer={removeBootstrapServer}
+        onUpdateBootstrapServer={updateBootstrapServer}
+        onResetTruststore={resetTruststore}
+        onUploadTruststore={uploadTruststore}
+        onClearFeedback={clearClusterFormFeedback}
+      />
+    {:else}
+      <section class={`cluster-summary panel ${refreshFlash ? "is-refreshing" : ""}`}>
+        <header class="topbar">
+          <div class="title-wrap">
+            <h2>{activeCluster || "No cluster selected"}</h2>
+            <p class={`last-updated ${timestampPulse ? "is-updating" : ""}`}>
+              Last updated: <strong>{formatTimestamp(lastUpdated)}</strong>
+            </p>
           </div>
-          <div class="overview-item">
-            <span>Worst Topic</span>
-            <strong>{worstTopicName}</strong>
+
+          <div class="controls">
+            <button class="header-btn" on:click={() => fetchSnapshot(true)} disabled={!activeCluster}>
+              {isLoadingSnapshot ? "Refreshing..." : "Refresh Now"}
+            </button>
+
+            <button class="header-btn" on:click={resetReferenceScale} disabled={!activeCluster}>
+              Reset Peak
+            </button>
+
+            <button class="header-btn" on:click={openSettings}>
+              Settings
+            </button>
+
+            <button
+              class={`header-btn ${autoMode ? "enabled" : ""}`}
+              on:click={toggleAutoMode}
+              disabled={!activeCluster}
+            >
+              {autoMode ? "Auto Mode ON" : "Auto Mode OFF"}
+            </button>
           </div>
-          <div class="overview-item">
-            <span>Highest Lag</span>
-            <strong>{formatLag(worstLag)}</strong>
+        </header>
+
+        {#if activeCluster && appSettings.showOverview}
+          <div class="summary-divider"></div>
+          <div class="overview-grid">
+            <div class="overview-item">
+              <span>Total Topics With Lag</span>
+              <strong>{sortedTopics.length}</strong>
+            </div>
+            <div class="overview-item">
+              <span>Worst Topic</span>
+              <strong>{worstTopicName}</strong>
+            </div>
+            <div class="overview-item">
+              <span>Highest Lag</span>
+              <strong>{formatLag(worstLag)}</strong>
+            </div>
+            <div class="overview-item">
+              <span>Topics Improving</span>
+              <strong>{improvingCount}/{sortedTopics.length || 0}</strong>
+            </div>
           </div>
-          <div class="overview-item">
-            <span>Topics Improving</span>
-            <strong>{improvingCount}/{sortedTopics.length || 0}</strong>
-          </div>
-        </div>
+        {/if}
+      </section>
+
+      {#if refreshError}
+        <p class="error panel" transition:fade={{ duration: appSettings.reduceMotion ? 0 : 170 }}>
+          {refreshError}
+        </p>
       {/if}
-    </section>
 
-    {#if refreshError}
-      <p class="error panel" transition:fade={{ duration: appSettings.reduceMotion ? 0 : 170 }}>
-        {refreshError}
-      </p>
-    {/if}
-
-    <section class="card-stack">
-      {#if !activeCluster}
-        <div class="empty panel">
-          <h3>Start by adding a Kafka cluster</h3>
-          <p>Use the left sidebar to add one or more cluster configurations.</p>
-        </div>
-      {:else if sortedTopics.length === 0}
-        <div class="empty panel">
-          <h3>No lagging topics</h3>
-          <p>Peak scale resets automatically when lag reaches zero.</p>
-        </div>
-      {:else}
-        {#each sections as section}
-          {#if section.items.length}
-            <div class={`section-header section-${section.key}`}>{sectionLabel(section.key)}</div>
-            {#each section.items as topic (topic.topic)}
-              <article
-                class={`topic-card panel severity-${severityClass(topic.aggregated_topic_lag)} ${
-                  severityClass(topic.aggregated_topic_lag) === "critical" && appSettings.pulseCritical
-                    ? "pulse"
-                    : ""
-                } ${topic.topic === worstTopicName ? "is-worst" : ""} ${
-                  recentlyUpdatedTopics[topic.topic] ? "lag-updated" : ""
-                }`}
-                animate:flip={{ duration: appSettings.reduceMotion ? 0 : 260 }}
-                out:fade={{ duration: appSettings.reduceMotion ? 0 : 170 }}
-                in:fade={{ duration: appSettings.reduceMotion ? 0 : 170 }}
-              >
-                <div class="card-top">
-                  <h3>{topic.topic}</h3>
-                  <span class={`trend-badge ${trendClass(topic)}`}>{trendText(topic.trend)}</span>
-                </div>
-
-                <div class="metric-row">
-                  <p class="lag-main">
-                    <span class="lag-label">Lag:</span>
-                    <strong>{formatLag(topic.aggregated_topic_lag)}</strong>
-                  </p>
-                  <p class="trend-main">
-                    {trendRateText(topic)}
-                    <span>{Math.round(peakPercent(topic))}%</span>
-                  </p>
-                </div>
-
-                <div class="ruler-wrap">
-                  <div class="ruler-line">
-                    <span class="ruler-progress" style={`width: ${rulerDotPosition(topic)}%`}></span>
-                    <span class="ruler-guide" style={`left: ${rulerDotPosition(topic)}%`}></span>
-                    <span class="ruler-dot" style={`left: ${rulerDotPosition(topic)}%`}></span>
+      <section class="card-stack">
+        {#if !activeCluster}
+          <div class="empty panel">
+            <h3>Start by adding a Kafka cluster</h3>
+            <p>Use the left sidebar to add one or more cluster configurations.</p>
+          </div>
+        {:else if sortedTopics.length === 0}
+          <div class="empty panel">
+            <h3>No lagging topics</h3>
+            <p>Peak scale resets automatically when lag reaches zero.</p>
+          </div>
+        {:else}
+          {#each sections as section}
+            {#if section.items.length}
+              <div class={`section-header section-${section.key}`}>{sectionLabel(section.key)}</div>
+              {#each section.items as topic (topic.topic)}
+                <article
+                  class={`topic-card panel severity-${severityClass(topic.aggregated_topic_lag)} ${
+                    severityClass(topic.aggregated_topic_lag) === "critical" && appSettings.pulseCritical
+                      ? "pulse"
+                      : ""
+                  } ${topic.topic === worstTopicName ? "is-worst" : ""} ${
+                    recentlyUpdatedTopics[topic.topic] ? "lag-updated" : ""
+                  }`}
+                  animate:flip={{ duration: appSettings.reduceMotion ? 0 : 260 }}
+                  out:fade={{ duration: appSettings.reduceMotion ? 0 : 170 }}
+                  in:fade={{ duration: appSettings.reduceMotion ? 0 : 170 }}
+                >
+                  <div class="card-top">
+                    <h3>{topic.topic}</h3>
+                    <span class={`trend-badge ${trendClass(topic)}`}>{trendText(topic.trend)}</span>
                   </div>
-                  <div class="ruler-labels">
-                    {#each rulerTicks as tick}
-                      <span>{formatRulerTick(tick)}</span>
-                    {/each}
+
+                  <div class="metric-row">
+                    <p class="lag-main">
+                      <span class="lag-label">Lag:</span>
+                      <strong>{formatLag(topic.aggregated_topic_lag)}</strong>
+                    </p>
+                    <p class="trend-main">
+                      {trendRateText(topic)}
+                      <span>{Math.round(peakPercent(topic))}%</span>
+                    </p>
                   </div>
-                </div>
 
-                <div class="card-actions">
-                  <button class="ghost small" on:click={() => toggleDetails(topic.topic)}>
-                    {expandedTopic === topic.topic ? "Details ▲" : "Details ▼"}
-                  </button>
-                </div>
+                  <div class="ruler-wrap">
+                    <div class="ruler-line">
+                      <span class="ruler-progress" style={`width: ${rulerDotPosition(topic)}%`}></span>
+                      <span class="ruler-guide" style={`left: ${rulerDotPosition(topic)}%`}></span>
+                      <span class="ruler-dot" style={`left: ${rulerDotPosition(topic)}%`}></span>
+                    </div>
+                    <div class="ruler-labels">
+                      {#each rulerTicks as tick}
+                        <span>{formatRulerTick(tick)}</span>
+                      {/each}
+                    </div>
+                  </div>
 
-                {#if expandedTopic === topic.topic}
-                  <div
-                    class="partition-view"
-                    transition:slide={{ duration: appSettings.reduceMotion ? 0 : 180 }}
-                  >
-                    {#if isLoadingPartition && !partitionCache[topic.topic]}
-                      <p class="muted">Loading partition data...</p>
-                    {:else if !partitionCache[topic.topic] || partitionCache[topic.topic].length === 0}
-                      <p class="muted">No partition lag data available.</p>
-                    {:else}
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Partition</th>
-                            <th>Lag</th>
-                            <th>Visual</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {#each partitionCache[topic.topic] as part}
+                  <div class="card-actions">
+                    <button class="ghost small" on:click={() => toggleDetails(topic.topic)}>
+                      {expandedTopic === topic.topic ? "Details ▲" : "Details ▼"}
+                    </button>
+                  </div>
+
+                  {#if expandedTopic === topic.topic}
+                    <div
+                      class="partition-view"
+                      transition:slide={{ duration: appSettings.reduceMotion ? 0 : 180 }}
+                    >
+                      {#if isLoadingPartition && !partitionCache[topic.topic]}
+                        <p class="muted">Loading partition data...</p>
+                      {:else if !partitionCache[topic.topic] || partitionCache[topic.topic].length === 0}
+                        <p class="muted">No partition lag data available.</p>
+                      {:else}
+                        <table>
+                          <thead>
                             <tr>
-                              <td>{part.partition}</td>
-                              <td>{formatLag(part.lag_value)}</td>
-                              <td>
-                              <div class="mini-track">
-                                <div
-                                  class="mini-fill"
-                                  style={`width: ${miniBarWidth(part, topic.aggregated_topic_lag)}`}
-                                ></div>
-                              </div>
-                              </td>
+                              <th>Partition</th>
+                              <th>Lag</th>
+                              <th>Visual</th>
                             </tr>
-                          {/each}
-                        </tbody>
-                      </table>
-                    {/if}
-                  </div>
-                {/if}
-              </article>
-            {/each}
-          {/if}
-        {/each}
-      {/if}
-    </section>
+                          </thead>
+                          <tbody>
+                            {#each partitionCache[topic.topic] as part}
+                              <tr>
+                                <td>{part.partition}</td>
+                                <td>{formatLag(part.lag_value)}</td>
+                                <td>
+                                  <div class="mini-track">
+                                    <div
+                                      class="mini-fill"
+                                      style={`width: ${miniBarWidth(part, topic.aggregated_topic_lag)}`}
+                                    ></div>
+                                  </div>
+                                </td>
+                              </tr>
+                            {/each}
+                          </tbody>
+                        </table>
+                      {/if}
+                    </div>
+                  {/if}
+                </article>
+              {/each}
+            {/if}
+          {/each}
+        {/if}
+      </section>
+    {/if}
   </main>
 
   {#if showSettings}
